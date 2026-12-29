@@ -1,0 +1,244 @@
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include <stdio.h>
+
+/* ============================================================
+ * 1. ARMAZENAMENTO DECIMAL (1 GB = 1.000.000.000 BYTES)
+ * ============================================================ */
+#define DEC_KB 1000ULL
+#define DEC_MB 1000000ULL
+#define DEC_GB 1000000000ULL
+
+#define DISK_MIN_DEC_BYTES (1ULL * DEC_GB)
+#define DISK_MAX_DEC_BYTES (5ULL * DEC_GB)
+
+typedef struct {
+    uint64_t total_bytes;
+    uint64_t whole_gb;
+    uint64_t remainder_mb;
+} disk_dec_info_t;
+
+static disk_dec_info_t calc_disk_dec(uint64_t bytes) {
+    disk_dec_info_t info;
+    info.total_bytes = bytes;
+    info.whole_gb = bytes / DEC_GB;
+    info.remainder_mb = (bytes % DEC_GB) / DEC_MB;
+    return info;
+}
+
+/* ============================================================
+ * 2. CONTROLE DE RAM (< 10 MB) E CPU (REPOUSO ~0.5% / BURST 100%)
+ * ============================================================ */
+#define RAM_BASE_LIMIT_BYTES   (10U * 1024U * 1024U) /* < 10 MB */
+#define ARENA_POOL_BYTES       (4U * 1024U * 1024U)  /* 4 MB */
+#define CPU_IDLE_PERMILLE      5u                    /* ~0.5% */
+#define CPU_BURST_PERMILLE     1000u                 /* 100% no burst */
+
+typedef enum {
+    MODE_IDLE = 0,
+    MODE_WINDOW_BURST = 1
+} cpu_mode_t;
+
+typedef struct {
+    size_t ram_used;
+    size_t arena_offset;
+    uint8_t arena[ARENA_POOL_BYTES];
+    uint64_t disk_bytes;
+    uint32_t cpu_permille;
+    cpu_mode_t mode;
+    uint32_t burst_ticks;
+} kernel_state_t;
+
+static bool kernel_init(kernel_state_t *k, uint64_t disk_bytes) {
+    if (!k) return false;
+    if (disk_bytes < DISK_MIN_DEC_BYTES || disk_bytes > DISK_MAX_DEC_BYTES) {
+        return false;
+    }
+    k->ram_used = 2U * 1024U * 1024U;
+    k->arena_offset = 0;
+    k->disk_bytes = disk_bytes;
+    k->cpu_permille = CPU_IDLE_PERMILLE;
+    k->mode = MODE_IDLE;
+    k->burst_ticks = 0;
+    return true;
+}
+
+static bool kernel_alloc_ram(kernel_state_t *k, size_t bytes) {
+    if (!k) return false;
+    if (k->ram_used + bytes > RAM_BASE_LIMIT_BYTES) {
+        return false;
+    }
+    k->ram_used += bytes;
+    return true;
+}
+
+static void *arena_alloc(kernel_state_t *k, size_t size, size_t align) {
+    if (!k) return NULL;
+    size_t mask = align - 1;
+    size_t off = (k->arena_offset + mask) & ~mask;
+    if (off + size > ARENA_POOL_BYTES) return NULL;
+    if (!kernel_alloc_ram(k, size)) return NULL;
+    void *ptr = &k->arena[off];
+    k->arena_offset = off + size;
+    return ptr;
+}
+
+static void on_open_window_burst(kernel_state_t *k, size_t win_bytes) {
+    if (!k) return;
+    (void)kernel_alloc_ram(k, win_bytes);
+    k->mode = MODE_WINDOW_BURST;
+    k->cpu_permille = CPU_BURST_PERMILLE;
+    k->burst_ticks = 15;
+}
+
+static void on_timer_tick(kernel_state_t *k) {
+    if (!k) return;
+    if (k->mode == MODE_WINDOW_BURST) {
+        if (k->burst_ticks > 0) {
+            k->burst_ticks--;
+        } else {
+            k->mode = MODE_IDLE;
+            k->cpu_permille = CPU_IDLE_PERMILLE;
+        }
+    }
+}
+
+/* ============================================================
+ * 3. DETECTOR DE BINÁRIOS (PE / ELF / MACH-O) + SYSCALLS
+ * ============================================================ */
+typedef enum {
+    FMT_UNKNOWN = 0,
+    FMT_ELF,
+    FMT_PE,
+    FMT_MACHO
+} bin_format_t;
+
+typedef enum {
+    SYS_EXIT = 1,
+    SYS_WRITE = 2,
+    SYS_OPEN_WIN = 3
+} syscall_nr_t;
+
+static uint32_t u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] |
+           ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static bin_format_t detect_bin_format(const uint8_t *buf, size_t len) {
+    if (!buf || len < 4) return FMT_UNKNOWN;
+
+    if (buf[0] == 0x7F && buf[1] == 'E' && buf[2] == 'L' && buf[3] == 'F') {
+        return FMT_ELF;
+    }
+    if (buf[0] == 'M' && buf[1] == 'Z' && len >= 0x40) {
+        uint32_t pe_off = u32_le(&buf[0x3C]);
+        if (pe_off + 4 <= len &&
+            buf[pe_off] == 'P' && buf[pe_off + 1] == 'E' &&
+            buf[pe_off + 2] == 0 && buf[pe_off + 3] == 0) {
+            return FMT_PE;
+        }
+    }
+    uint32_t magic = u32_le(buf);
+    if (magic == 0xFEEDFACEu || magic == 0xFEEDFACFu ||
+        magic == 0xCEFAEDFEu || magic == 0xCFFAEDFEu) {
+        return FMT_MACHO;
+    }
+    return FMT_UNKNOWN;
+}
+
+static int64_t handle_syscall(kernel_state_t *k, uint64_t nr, uint64_t a1, uint64_t a2) {
+    switch ((syscall_nr_t)nr) {
+        case SYS_WRITE:
+            if (a1) {
+                printf("[SYSCALL WRITE] %s\n", (const char *)(uintptr_t)a1);
+            }
+            return (int64_t)a2;
+        case SYS_OPEN_WIN:
+            on_open_window_burst(k, (size_t)a2);
+            printf("[SYSCALL OPEN_WIN] Janela '%s' em modo BURST (%u por mil)\n",
+                   a1 ? (const char *)(uintptr_t)a1 : "Janela",
+                   k ? k->cpu_permille : 0u);
+            return 0;
+        case SYS_EXIT:
+        default:
+            return 0;
+    }
+}
+
+/* ============================================================
+ * 4. COMPOSITOR VISUAL LEVE (ERGONOMIA FAMILIAR, ARTE PRÓPRIA)
+ * ============================================================ */
+typedef struct {
+    uint32_t *fb;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pitch;
+} framebuffer_t;
+
+static void draw_rect(framebuffer_t *fb, int x, int y, int w, int h, uint32_t color) {
+    if (!fb || !fb->fb) return;
+    for (int py = y; py < y + h; py++) {
+        if (py < 0 || (uint32_t)py >= fb->height) continue;
+        for (int px = x; px < x + w; px++) {
+            if (px < 0 || (uint32_t)px >= fb->width) continue;
+            fb->fb[(uint32_t)py * fb->pitch + (uint32_t)px] = color;
+        }
+    }
+}
+
+static void render_ui_frame(framebuffer_t *fb, int active_tab) {
+    if (!fb || !fb->fb) return;
+    /* Fundo e barra inferior */
+    draw_rect(fb, 0, 0, (int)fb->width, (int)fb->height - 36, 0x00151E2E);
+    draw_rect(fb, 0, (int)fb->height - 36, (int)fb->width, 36, 0x000D131F);
+    draw_rect(fb, 8, (int)fb->height - 30, 68, 24, 0x002563EB);
+
+    /* Janela e 3 abas */
+    draw_rect(fb, 60, 50, 520, 320, 0x00F1F5F9);
+    draw_rect(fb, 60, 50, 520, 28, 0x001E293B);
+    for (int i = 0; i < 3; i++) {
+        uint32_t c = (i == active_tab) ? 0x00FFFFFF : 0x00CBD5E1;
+        draw_rect(fb, 72 + i * 120, 84, 112, 24, c);
+    }
+}
+
+/* ============================================================
+ * 5. EXECUÇÃO DE TESTE INTEGRADO
+ * ============================================================ */
+int main(void) {
+    kernel_state_t k;
+    if (!kernel_init(&k, 2ULL * DEC_GB)) {
+        printf("Falha ao inicializar kernel com tamanho de disco invalido.\n");
+        return 1;
+    }
+
+    disk_dec_info_t d = calc_disk_dec(k.disk_bytes);
+    printf("Disco: %llu bytes (%llu GB / %llu MB decimais)\n",
+           (unsigned long long)d.total_bytes,
+           (unsigned long long)d.whole_gb,
+           (unsigned long long)d.remainder_mb);
+
+    uint8_t sample_elf[8] = { 0x7F, 'E', 'L', 'F', 2, 1, 1, 0 };
+    printf("Formato detectado: %d | RAM inicial: %zu bytes | CPU: %u/1000\n",
+           detect_bin_format(sample_elf, sizeof(sample_elf)),
+           k.ram_used,
+           k.cpu_permille);
+
+    handle_syscall(&k, SYS_OPEN_WIN, (uint64_t)(uintptr_t)"Aba Principal", 65536u);
+    handle_syscall(&k, SYS_WRITE, (uint64_t)(uintptr_t)"Kernel inicializado com sucesso.", 32u);
+
+    for (int i = 0; i < 20; i++) {
+        on_timer_tick(&k);
+    }
+    printf("Apos ticks -> Modo: %d | CPU: %u/1000\n", k.mode, k.cpu_permille);
+
+    /* Buffer em memória apenas para teste de compilação/renderização local */
+    static uint32_t test_pixels[800 * 600];
+    framebuffer_t fb = { .fb = test_pixels, .width = 800, .height = 600, .pitch = 800 };
+    render_ui_frame(&fb, 0);
+
+    return 0;
+}
